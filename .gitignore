@@ -1,0 +1,15 @@
+# Per-machine configuration and planning
+/PLAN.md
+/notebook.remmina
+/rdp-login
+*.cred
+*.crt
+*.key
+*.pem
+*.p12
+*.log
+*.env
+__pycache__/
+build/
+*.old
+*.bak

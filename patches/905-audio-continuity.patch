@@ -1,0 +1,25 @@
+--- a/src/AudioStream.cpp
++++ b/src/AudioStream.cpp
+@@ -496,8 +496,8 @@
+                                              "Capture",
+                                              PW_KEY_NODE_NAME,
+                                              "krdp-audio-output",
+-                                             PW_KEY_NODE_FORCE_QUANTUM,
+-                                             "256",
++                                             PW_KEY_NODE_LATENCY,
++                                             "512/48000",
+                                              PW_KEY_STREAM_CAPTURE_SINK,
+                                              "true",
+                                              PW_KEY_TARGET_OBJECT,
+@@ -529,7 +529,10 @@
+ {
+     const std::vector<uint8_t> captured = captureRing.readAll();
+     const auto now = std::chrono::steady_clock::now();
+-    if (std::any_of(captured.begin(), captured.end(), [](uint8_t byte) {
++    // With AAC, closing RDPSND after each pause discards the client decoder
++    // while the server encoder and its timeline continue. Keep them in sync.
++    // Preserve silence suppression for the high-bandwidth PCM fallback.
++    if (codec == Codec::Aac || std::any_of(captured.begin(), captured.end(), [](uint8_t byte) {
+             return byte != 0;
+         })) {
+         lastSound = now;

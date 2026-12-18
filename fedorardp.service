@@ -1,0 +1,16 @@
+[Unit]
+Description=FedoraRdp for Plasma (loopback by default)
+After=plasma-core.target plasma-xdg-desktop-portal-kde.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/bitrusted/FedoraRdp/start.sh
+ExecStopPost=%h/bitrusted/FedoraRdp/stop.sh
+# Machine-specific encrypted systemd credential. Keep it outside this repository.
+LoadCredentialEncrypted=rdp-password:%h/.local/share/krdpserver/rdp-password.cred
+Environment="QT_LOGGING_RULES=org.kde.krdp*=true"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=plasma-workspace.target

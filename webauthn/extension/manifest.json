@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "FedoraRdp Security Key",
+  "version": "0.1.0",
+  "description": "Use an existing FIDO2 key on your RDP client for one sign-in.",
+  "key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiU9uqV+d7HGouJePavEJ3jbKqCtJGBIyh/G56rhjV7zzBoaDlYDsOtxqa14p0vfkiNYs8sR68TS5vLePS2FT4Q==",
+  "permissions": [
+    "webAuthenticationProxy",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "Use the RDP security key for one sign-in"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  }
+}

@@ -1,0 +1,68 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 6e40745..1abc905 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -45,6 +45,8 @@ target_sources(KRdp PRIVATE
+     NetworkDetection.h
+     FreeRDPLogging.cpp
+     FreeRDPLogging.h
++    WebAuthnChannel.cpp
++    Assertion.cpp
+     TlsHelpers.cpp
+     TlsHelpers.h
+ )
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index 9dbe4c6..2d1f741 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -37,6 +37,7 @@
+ #include "PeerContext_p.h"
+ #include "Server.h"
+ #include "VideoStream.h"
++#include "WebAuthnChannel.h"
+ 
+ #include <KUser>
+ 
+@@ -547,6 +548,7 @@ void RdpConnection::run(std::stop_token stopToken)
+ {
+     auto context = reinterpret_cast<PeerContext *>(d->peer->context);
+     auto channelEvent = WTSVirtualChannelManagerGetEventHandle(context->virtualChannelManager);
++    WebAuthn::Channel webAuthn;
+     BYTE lastDrdynvcState = 0xFF;
+     bool lastDrdynvcJoined = false;
+     setState(State::Running);
+@@ -568,7 +570,7 @@ void RdpConnection::run(std::stop_token stopToken)
+             events[waitCount++] = audioWake;
+         }
+         // Wait for something to happen on the connection.
+-        DWORD waitResult = WaitForMultipleObjects(waitCount, events.data(), FALSE, INFINITE);
++        DWORD waitResult = WaitForMultipleObjects(waitCount, events.data(), FALSE, webAuthn.active() ? 100 : INFINITE);
+ 
+         // Bail out before touching the peer transport if we were asked to stop,
+         // so teardown stays race-free.
+@@ -581,6 +583,9 @@ void RdpConnection::run(std::stop_token stopToken)
+             break;
+         }
+ 
++        webAuthn.update();
++        if (waitResult == WAIT_TIMEOUT) continue;
++
+         if (audioWakeIndex >= 0 && waitResult == static_cast<DWORD>(WAIT_OBJECT_0 + audioWakeIndex)) {
+             ResetEvent(events[audioWakeIndex]);
+             d->audioStream->handleMessages();
+@@ -644,6 +649,7 @@ void RdpConnection::run(std::stop_token stopToken)
+                 }
+ 
+                 d->audinStream->open();
++                webAuthn.open(context->virtualChannelManager);
+             }
+         }
+ 
+@@ -652,6 +658,7 @@ void RdpConnection::run(std::stop_token stopToken)
+         d->networkDetection->update();
+     }
+ 
++    webAuthn.close();
+     qCDebug(KRDP) << "Closing session";
+ 
+     // Close the peer here, on the thread that owns it. Every other close path

@@ -1,0 +1,83 @@
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index 56f63f0..63251ce 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -118,6 +118,18 @@ SessionController::SessionController(KRdp::Server *server, SessionType sessionTy
+     m_sni->setContextMenu(menu);
+ 
+     watchSessionActive();
++
++    const auto screenSaver = u"org.freedesktop.ScreenSaver"_s;
++    QDBusConnection::sessionBus().connect(screenSaver, u"/ScreenSaver"_s, screenSaver, u"ActiveChanged"_s, this, SLOT(onScreenLockChanged(bool)));
++    const QDBusReply<bool> locked = QDBusInterface(screenSaver, u"/ScreenSaver"_s, screenSaver).call(u"GetActive"_s);
++    m_loginRequired = !locked.isValid() || locked.value();
++}
++
++void SessionController::onScreenLockChanged(bool locked)
++{
++    if (!locked) {
++        m_loginRequired = false;
++    }
+ }
+ 
+ SessionController::~SessionController() noexcept
+@@ -249,6 +261,10 @@ void SessionController::onSessionUnlockRequested()
+ 
+ void SessionController::setSessionLocked(bool locked)
+ {
++    if (!locked && m_loginRequired) {
++        qInfo() << "krdp: session was never unlocked since we started, leaving that to the user";
++        return;
++    }
+     if (!locked) {
+         m_ownUnlock = true;
+     }
+diff --git a/server/SessionController.h b/server/SessionController.h
+index bc49bb4..178fc16 100644
+--- a/server/SessionController.h
++++ b/server/SessionController.h
+@@ -62,6 +62,7 @@ private:
+     void closeClients();
+     Q_SLOT void onSessionUnlockRequested();
+     void inhibitSleep();
++    Q_SLOT void onScreenLockChanged(bool locked);
+     Q_SLOT void onSessionPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+     KRdp::Server *m_server = nullptr;
+@@ -85,6 +86,9 @@ private:
+     std::function<void()> m_startPending;
+     // The next logind Unlock signal was caused by ourselves
+     bool m_ownUnlock = false;
++    // The session was already locked when we started, so nobody has proven to be its user to us yet (it may
++    // come from an automatic login). Leave the lock screen to the client until it was unlocked once.
++    bool m_loginRequired = false;
+     // The session was taken over by a login at the greeter, not by a mere VT switch
+     bool m_loginTakeover = false;
+     QElapsedTimer m_lastLoginUnlock;
+diff --git a/server/main.cpp b/server/main.cpp
+index db74efa..bd49a85 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -5,6 +5,7 @@
+ #include <csignal>
+ #include <filesystem>
+ 
++#include <QFile>
+ #include <QApplication>
+ #include <QCommandLineParser>
+ #include <QRegularExpression>
+@@ -125,6 +126,14 @@ int main(int argc, char **argv)
+         user.password = parser.value(u"password"_s);
+         server.addUser(user);
+     }
++    // A password handed over by systemd (LoadCredentialEncrypted=) also works while KWallet is still closed
++    else if (QFile credential(qEnvironmentVariable("CREDENTIALS_DIRECTORY") + u"/rdp-password"_s);
++             !config->users().isEmpty() && credential.open(QIODevice::ReadOnly)) {
++        KRdp::User user;
++        user.name = config->users().constFirst();
++        user.password = QString::fromUtf8(credential.readAll().trimmed());
++        server.addUser(user);
++    }
+     // Otherwise use KCM username list
+     else {
+         server.setUsePAMAuthentication(config->systemUserEnabled());

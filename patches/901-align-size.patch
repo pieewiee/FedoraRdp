@@ -1,0 +1,15 @@
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index 18eb049..db46141 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -430,7 +430,9 @@ void VideoStream::seedQuality(quint8 quality)
+ 
+ void VideoStream::setRequestedSize(const QSize &size)
+ {
+-    d->surface->setRequestedSize(size);
++    // With a width that is no multiple of 16 (64 bytes per line) the encoded picture comes out skewed, on Intel at least.
++    // ponytail: works around a stride mix-up somewhere below us (KPipeWire/VAAPI), costs up to 15 pixels at the right edge.
++    d->surface->setRequestedSize(QSize(size.width() & ~15, size.height() & ~1));
+ }
+ 
+ void VideoStream::setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd)

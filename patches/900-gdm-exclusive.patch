@@ -1,0 +1,236 @@
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index 00bbcaf..eab8788 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -8,12 +8,14 @@
+ #include <QAction>
+ #include <QCoreApplication>
+ #include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDBusInterface>
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
+ #include <QDBusReply>
+ #include <QMenu>
++#include <QTimer>
+ 
+ #include <KLocalizedString>
+ 
+@@ -129,6 +131,14 @@ void SessionController::switchToGreeter()
+                                                           QStringLiteral("org.freedesktop.DisplayManager.Seat"),
+                                                           QStringLiteral("SwitchToGreeter"));
+ 
++    // GDM does not implement org.freedesktop.DisplayManager. This is what "Switch User" in GNOME uses.
++    if (QDBusConnection::systemBus().interface()->isServiceRegistered(u"org.gnome.DisplayManager"_s)) {
++        message = QDBusMessage::createMethodCall(u"org.gnome.DisplayManager"_s,
++                                                 u"/org/gnome/DisplayManager/LocalDisplayFactory"_s,
++                                                 u"org.gnome.DisplayManager.LocalDisplayFactory"_s,
++                                                 u"CreateTransientDisplay"_s);
++    }
++
+     QDBusPendingCall pendingCall = QDBusConnection::systemBus().asyncCall(message);
+ 
+     auto *watcher = new QDBusPendingCallWatcher(pendingCall);
+@@ -176,8 +186,56 @@ void SessionController::setOperationMode(OperationMode mode)
+     m_operatingMode = mode;
+ }
+ 
++void SessionController::closeClients()
++{
++    for (const auto &wrapper : m_wrappers) {
++        if (wrapper->connection) {
++            wrapper->connection->close(KRdp::RdpConnection::CloseReason::OtherConnection);
++        }
++    }
++}
++
++void SessionController::enterRemoteAccess()
++{
++    m_loginTakeover = false;
++    m_lastLoginUnlock.invalidate();
++
++    if (!m_sessionActive) {
++        // The greeter is still there from the previous connection, don't start another one
++        setSessionLocked(false);
++        return;
++    }
++
++    // Only unlock once the physical screens no longer show our session
++    m_unlockPending = true;
++    switchToGreeter();
++    QTimer::singleShot(std::chrono::seconds(15), this, [this] {
++        if (m_unlockPending) {
++            qWarning() << "krdp: the seat did not switch to the greeter, refusing remote access";
++            m_unlockPending = false;
++            closeClients();
++        }
++    });
++}
++
++void SessionController::onSessionUnlockRequested()
++{
++    if (m_ownUnlock) {
++        m_ownUnlock = false;
++        return;
++    }
++    // logind only sends this for root or the session's own user: the greeter after a successful login
++    m_lastLoginUnlock.start();
++    if (m_sessionActive) {
++        m_loginTakeover = true;
++    }
++}
++
+ void SessionController::setSessionLocked(bool locked)
+ {
++    if (!locked) {
++        m_ownUnlock = true;
++    }
+     auto bus = QDBusConnection::systemBus();
+     const QString service = u"org.freedesktop.login1"_s;
+ 
+@@ -215,22 +273,48 @@ void SessionController::watchSessionActive()
+                                              u"PropertiesChanged"_s,
+                                              this,
+                                              SLOT(onSessionPropertiesChanged(QString, QVariantMap, QStringList)));
++        QDBusConnection::systemBus().connect(u"org.freedesktop.login1"_s,
++                                             reply.value().path(),
++                                             u"org.freedesktop.login1.Session"_s,
++                                             u"Unlock"_s,
++                                             this,
++                                             SLOT(onSessionUnlockRequested()));
++        QDBusInterface session(u"org.freedesktop.login1"_s, reply.value().path(), u"org.freedesktop.login1.Session"_s, QDBusConnection::systemBus());
++        m_sessionActive = session.property("Active").toBool();
+     });
+ }
+ 
+ void SessionController::onSessionPropertiesChanged(const QString &, const QVariantMap &changed, const QStringList &)
+ {
+-    // In remote access mode the physical seat shows the greeter while clients are connected. If the
+-    // session becomes active again, someone logged in there or switched VT: disconnect the clients
+-    if (m_operatingMode != OperationMode::RemoteAccess || m_wrappers.empty() || !changed.value(u"Active"_s).toBool()) {
++    if (!changed.contains(u"Active"_s)) {
++        return;
++    }
++    m_sessionActive = changed.value(u"Active"_s).toBool();
++    if (m_operatingMode != OperationMode::RemoteAccess || m_wrappers.empty()) {
+         return;
+     }
+ 
+-    for (const auto &wrapper : m_wrappers) {
+-        if (wrapper->connection) {
+-            wrapper->connection->close(KRdp::RdpConnection::CloseReason::OtherConnection);
++    if (!m_sessionActive) {
++        if (m_unlockPending) {
++            m_unlockPending = false;
++            setSessionLocked(false);
++            // A stream started while KWin drops the physical outputs stays black.
++            // ponytail: fixed delay, KWin offers no signal for "outputs are gone". Raise it if the screen stays black.
++            QTimer::singleShot(std::chrono::milliseconds(500), this, std::exchange(m_startPending, {}));
+         }
++        return;
++    }
++
++    // In remote access mode the physical seat shows the greeter while clients are connected. If the
++    // session becomes active again, someone logged in there or switched VT: disconnect the clients.
++    // After a login the greeter asks logind to unlock the session, before or after this signal.
++    // Without that it was only a VT switch, so lock right away.
++    m_unlockPending = false;
++    m_loginTakeover = m_lastLoginUnlock.isValid() && !m_lastLoginUnlock.hasExpired(5000);
++    if (!m_loginTakeover) {
++        setSessionLocked(true);
+     }
++    closeClients();
+ }
+ 
+ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+@@ -259,16 +343,11 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+                 break;
+             case OperationMode::RemoteAccess:
+                 // a new connection takes the session over from the existing ones
+-                for (const auto &other : m_wrappers) {
+-                    if (other->connection) {
+-                        other->connection->close(KRdp::RdpConnection::CloseReason::OtherConnection);
+-                    }
+-                }
++                closeClients();
+                 wrapper->session->setVirtualMonitor(defaultMonitor);
+                 // DAVE I kinda feel this shouldn't be here, we should message kwin which should then do this internally
+                 // we also want something to prevent a VT switch breaking things
+-                switchToGreeter();
+-                setSessionLocked(false);
++                enterRemoteAccess();
+                 break;
+             case OperationMode::AdditionalDisplay:
+                 wrapper->session->setVirtualMonitor(defaultMonitor);
+@@ -286,7 +365,10 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+                              m_wrappers.end());
+ 
+             if (m_wrappers.empty() && m_operatingMode == OperationMode::RemoteAccess) {
+-                setSessionLocked(true);
++                m_unlockPending = false;
++                if (!m_loginTakeover) {
++                    setSessionLocked(true);
++                }
+             }
+         });
+ 
+@@ -294,7 +376,15 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+             newConnection->close(KRdp::RdpConnection::CloseReason::None);
+         });
+ 
+-        wrapper->session->start();
++        if (m_unlockPending) {
++            m_startPending = [wrapper = QPointer(wrapper.get())] {
++                if (wrapper) {
++                    wrapper->session->start();
++                }
++            };
++        } else {
++            wrapper->session->start();
++        }
+         m_wrappers.push_back(std::move(wrapper));
+     });
+ }
+diff --git a/server/SessionController.h b/server/SessionController.h
+index f7d0e90..8624e11 100644
+--- a/server/SessionController.h
++++ b/server/SessionController.h
+@@ -8,6 +8,9 @@
+ #include <KStatusNotifierItem>
+ #include <vector>
+ 
++#include <QElapsedTimer>
++
++#include <functional>
+ #include <QObject>
+ 
+ namespace KRdp
+@@ -54,6 +57,9 @@ private:
+     void setSessionLocked(bool locked);
+     void switchToGreeter();
+     void watchSessionActive();
++    void enterRemoteAccess();
++    void closeClients();
++    Q_SLOT void onSessionUnlockRequested();
+     Q_SLOT void onSessionPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+     KRdp::Server *m_server = nullptr;
+@@ -69,5 +75,17 @@ private:
+ 
+     OperationMode m_operatingMode = OperationMode::SharedAccess;
+ 
++    // Whether our session is the one shown on the physical seat
++    bool m_sessionActive = true;
++    // A client waits for the seat to show the greeter before we unlock
++    bool m_unlockPending = false;
++    // Starts the screencast of that client
++    std::function<void()> m_startPending;
++    // The next logind Unlock signal was caused by ourselves
++    bool m_ownUnlock = false;
++    // The session was taken over by a login at the greeter, not by a mere VT switch
++    bool m_loginTakeover = false;
++    QElapsedTimer m_lastLoginUnlock;
++
+     KStatusNotifierItem *m_sni;
+ };

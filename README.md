@@ -1,0 +1,61 @@
+# FedoraRdp
+
+A per-user build of KDE KRdp for a Fedora Plasma Wayland notebook. The service listens on loopback and uses an SSH tunnel. The patch set adds audio, microphone support, display handoff and an experimental WebAuthn sign-in path for Edge.
+
+## Try a security key
+
+Use this with a trusted notebook and a trusted RDP client. The key stays plugged into the Linux computer running Remmina. The RDP connection must already be authenticated. This feature cannot sign you into RDP itself.
+
+1. On the client, use Remmina 1.4.44 or later built with FreeRDP 3.25 or later and the RDPEWA channel. Enable **Share WebAuthn (FIDO2) credentials** in the RDP profile. Connect again after changing the setting.
+2. On the notebook, install the build, register the native host and enable WebAuthn as described below. In Edge, open `edge://extensions`, enable developer mode if permitted, select **Load unpacked** and choose the checkout's `webauthn/extension` directory. Pin **FedoraRdp Security Key**. Extension ID `ajepakcdbodeiifllpdonlmgoljkphjh`.
+3. Open an HTTPS site where you already registered the key. Click the extension once **before** starting the security-key sign-in. Wait for **ON**. This arms one request for up to 85 seconds. Clicking again cancels it.
+4. Choose the security key on the site. Review the exact website and relying party in the notebook's KDE confirmation dialog. Only approve a sign-in you just initiated. Enter the key PIN in the client's own prompt if required, then touch the key. The extension detaches when the operation finishes.
+
+An exclamation mark means the request failed. Hover over the extension for details. Verify that the new connection negotiated the channel with `journalctl --user -u fedorardp -b --grep='WebAuthn redirection ready'`. When the channel is absent, ordinary RDP should still work.
+
+**Scope** — Existing-key authentication only. The implementation requests user presence and verification and rejects responses missing either flag. It supports ordinary HTTPS origins on the default port and same-origin frames. It does not enroll keys, enumerate credentials, expose a USB device, handle cross-origin sign-in frames or implement advanced WebAuthn extensions. Desktop applications can use it through a supported browser profile with the extension loaded. Delinea's isolated sign-in profile may require separate integration. A successful channel negotiation does not prove a real key works with any particular identity provider.
+
+## Build and install
+
+Use Fedora KDE or a Fedora-based immutable desktop with Podman, Git, KDialog, Python 3, OpenSSL and an existing working KRdp setup. This build targets the Qt minor version of the machine running the build. The default service expects this checkout under `~/bitrusted/FedoraRdp`. Adjust the unit paths if using another directory.
+
+```sh
+./build.sh
+mkdir -p ~/.config/systemd/user
+ln -s "$PWD/fedorardp.service" ~/.config/systemd/user/fedorardp.service
+systemctl --user daemon-reload
+```
+
+The build pins the KDE revision in `UPSTREAM`, applies the ordered patches, copies in the WebAuthn sources, runs the assertion checks, verifies the dynamic loader and swaps in the new directory. It preserves any previous build in a dated backup. Use `STAGE_ONLY=1 ./build.sh` for a build without installation.
+
+The supplied user unit expects the owner's encrypted systemd credential at `~/.local/share/krdpserver/rdp-password.cred` and an existing KRdp user. Provision it with your normal credential-management process. Keep certificates, credentials, personal profiles and local login automation out of Git. The default exclusive configuration can unlock the user's existing Plasma session following RDP authentication. Use only a trusted client and keep the listener on loopback. Review the shared-mode fallback in `start.sh` before deployment.
+
+```sh
+# Optional WebAuthn support for Edge Stable
+python3 webauthn/register.py
+mkdir -p ~/.config/systemd/user/fedorardp.service.d
+install -m 600 webauthn/enable.conf ~/.config/systemd/user/fedorardp.service.d/webauthn.conf
+systemctl --user daemon-reload
+systemctl --user enable fedorardp.service
+# Run from a local console or separate SSH connection after RDP disconnects.
+systemctl --user restart fedorardp.service
+```
+
+Copy `notebook.remmina.example` to a local profile. Replace the example tunnel endpoint, fill in user names and verify the host and server identities. Personal settings stay outside the repository. For rollback, disable the WebAuthn drop-in, remove the extension and its user-specific native messaging manifest, then reload the user manager and restart the service when disconnected. Restore the previous installation directory if needed.
+
+## Verification
+
+- `webauthn/tests/run.sh` needs a compiler and Qt 6 Core headers. It runs in the build container and uses synthetic fixtures.
+- `python3 webauthn/tests/native.py` checks the extension ID and rejects an unrecognized native caller.
+- `webauthn/tests/channel.sh` exercises the installed build with a disposable loopback account and SDL FreeRDP. It checks API-version negotiation and rejection of an invalid request without touching a key. Run while disconnected from RDP.
+- `./test.sh` checks graphics delivery on a separate loopback port. Run on an unlocked desktop when displaying the desktop locally is appropriate.
+
+## Implementation and trust boundary
+
+The Chromium [Web Authentication Proxy API](https://developer.chrome.com/docs/extensions/reference/api/webAuthenticationProxy) provides the browser-validated caller context. The extension requests only that API and native messaging. The [Edge native messaging host](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging) uses a per-user Linux socket. Both endpoints check the peer UID and the host checks the installed server executable. Processes running as the same desktop user are part of the trust boundary. The server requires interactive approval before forwarding a sign-in and only accepts a response for the outstanding operation. A timeout retires the channel until reconnection. Browser cancellation discards the response. A client PIN prompt may still need dismissal.
+
+The wire format targets FreeRDP's [RDPEWA client](https://github.com/FreeRDP/FreeRDP/tree/3.34.1/channels/rdpewa/client) and the [Microsoft channel specification](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/68f2df2e-7c40-4a93-9bb0-517e4283a991). Requests and replies are handled in memory. Keep FreeRDP trace logging off during real sign-ins.
+
+## Patch provenance
+
+The base project is [KDE KRdp](https://invent.kde.org/plasma/krdp). The patches incorporate work from KDE merge requests [239](https://invent.kde.org/plasma/krdp/-/merge_requests/239), [305](https://invent.kde.org/plasma/krdp/-/merge_requests/305) and [311](https://invent.kde.org/plasma/krdp/-/merge_requests/311). Patch 313 is included upstream. Local patches cover GDM handoff, video alignment, standby inhibition, first login, audio continuity and WebAuthn. Upstream files retain their copyright and license notices. See the SPDX identifiers and license texts in `LICENSES/`.

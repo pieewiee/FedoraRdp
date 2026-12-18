@@ -1,0 +1,236 @@
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index 2ed887c..2bea8c3 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
+ #include <optional>
+@@ -156,10 +157,13 @@ public:
+     uint16_t nextSurfaceId = 1;
+     bool enabled = false;
+     bool streamingEnabled = false;
+-    bool capsConfirmed = false;
++    std::atomic_bool capsConfirmed{false};
+     bool channelOpen = false;
+ 
+     std::jthread frameSubmissionThread;
++    std::mutex submissionWakeMutex;
++    std::condition_variable_any submissionWakeCv;
++    bool submissionWakePending = false;
+     QSet<uint32_t> pendingFrames;
+     bool frameAcknowledgementSuspended = false;
+     std::mutex pendingFramesMutex;
+@@ -312,16 +316,27 @@ bool VideoStream::initialize()
+ 
+     d->frameSubmissionThread = std::jthread([this](std::stop_token token) {
+         while (!token.stop_requested()) {
+-            if (!hasInFlightCapacity() || !d->gfxContext || !d->capsConfirmed) {
+-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-                continue;
++            {
++                std::lock_guard lock(d->submissionWakeMutex);
++                d->submissionWakePending = false;
+             }
+ 
+-            if (!d->surface->hasNextFrame()) {
+-                std::this_thread::sleep_for(std::chrono::milliseconds(1000) / d->requestedFrameRate.load());
++            const bool canSend = d->gfxContext && d->capsConfirmed.load(std::memory_order_acquire) && hasInFlightCapacity() && d->surface->hasNextFrame();
++            if (canSend) {
++                if (sendNextFrame()) {
++                    continue;
++                }
++                std::unique_lock lock(d->submissionWakeMutex);
++                d->submissionWakeCv.wait_for(lock, token, std::chrono::milliseconds(2), [this]() {
++                    return d->submissionWakePending;
++                });
+                 continue;
+             }
+-            sendNextFrame();
++
++            std::unique_lock lock(d->submissionWakeMutex);
++            d->submissionWakeCv.wait(lock, token, [this]() {
++                return d->submissionWakePending;
++            });
+         }
+     });
+ 
+@@ -451,9 +466,9 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+     // initial setup and again after confirming. If we already confirmed
+     // caps, this is a GFX channel reset — clear surface state so
+     // surfaces get re-created on the next frame.
+-    if (d->capsConfirmed) {
++    if (d->capsConfirmed.load(std::memory_order_acquire)) {
+         qCDebug(KRDP) << "GFX channel reset (re-advertisement), resetting surface state";
+-        d->capsConfirmed = false;
++        d->capsConfirmed.store(false, std::memory_order_release);
+         d->surface->pendingReset = true;
+         destroySurface();
+     }
+@@ -540,7 +555,8 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
+         return status;
+     }
+ 
+-    d->capsConfirmed = true;
++    d->capsConfirmed.store(true, std::memory_order_release);
++    notifySubmissionThread();
+ 
+     return CHANNEL_RC_OK;
+ }
+@@ -549,21 +565,29 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
+ {
+     auto id = frameAcknowledge->frameId;
+ 
+-    std::lock_guard lock(d->pendingFramesMutex);
++    bool freedSlot = false;
++    {
++        std::lock_guard lock(d->pendingFramesMutex);
+ 
+-    d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
+-    if (d->frameAcknowledgementSuspended) {
+-        d->pendingFrames.clear();
+-        return CHANNEL_RC_OK;
+-    }
++        d->frameAcknowledgementSuspended = frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT;
++        if (d->frameAcknowledgementSuspended) {
++            d->pendingFrames.clear();
++            freedSlot = true;
++        } else {
++            auto itr = d->pendingFrames.constFind(id);
++            if (itr == d->pendingFrames.cend()) {
++                qCWarning(KRDP) << "Got frame acknowledge for an unknown frame";
++                return CHANNEL_RC_OK;
++            }
+ 
+-    auto itr = d->pendingFrames.constFind(id);
+-    if (itr == d->pendingFrames.cend()) {
+-        qCWarning(KRDP) << "Got frame acknowledge for an unknown frame";
+-        return CHANNEL_RC_OK;
++            d->pendingFrames.erase(itr);
++            freedSlot = true;
++        }
+     }
+ 
+-    d->pendingFrames.erase(itr);
++    if (freedSlot) {
++        notifySubmissionThread();
++    }
+ 
+     return CHANNEL_RC_OK;
+ }
+@@ -603,6 +627,7 @@ void VideoStream::destroySurface()
+         d->pendingFrames.clear();
+         d->frameAcknowledgementSuspended = false;
+     }
++    notifySubmissionThread();
+ 
+     auto &surface = d->surface->surface;
+     if (surface.id == 0) {
+@@ -772,7 +797,10 @@ void VideoStream::updateInFlightWindow()
+         const qsizetype cap = std::max<qsizetype>(MaximumInFlightFrames, qsizetype(std::ceil(fps * LatencyBudgetSec)));
+         window = std::clamp(bdp, qsizetype(MaximumInFlightFrames), cap);
+     }
+-    d->maxInFlight.store(window);
++    const qsizetype prev = d->maxInFlight.exchange(window);
++    if (window > prev) {
++        notifySubmissionThread();
++    }
+ }
+ 
+ void VideoStream::updateAdaptiveQuality()
+@@ -832,24 +860,33 @@ bool VideoStream::hasInFlightCapacity() const
+     return d->pendingFrames.size() < d->maxInFlight.load();
+ }
+ 
+-void VideoStream::sendNextFrame()
++void VideoStream::notifySubmissionThread()
++{
++    {
++        std::lock_guard lock(d->submissionWakeMutex);
++        d->submissionWakePending = true;
++    }
++    d->submissionWakeCv.notify_one();
++}
++
++bool VideoStream::sendNextFrame()
+ {
+     auto peer = d->session->rdpPeer();
+     if (peer->IsWriteBlocked && peer->IsWriteBlocked(peer)) {
+-        return;
++        return false;
+     }
+ 
+     if (!d->activeEncodingMode) {
+-        return;
++        return false;
+     }
+ 
+-    if (!d->gfxContext || !d->capsConfirmed) {
+-        return;
++    if (!d->gfxContext || !d->capsConfirmed.load(std::memory_order_acquire)) {
++        return false;
+     }
+ 
+     const VideoFrame frame = d->surface->takeNextFrame();
+     if (frame.size.isEmpty()) {
+-        return;
++        return false;
+     }
+ 
+     if (d->surface->pendingReset || d->surface->surface.size != frame.size) {
+@@ -878,6 +915,7 @@ void VideoStream::sendNextFrame()
+         std::lock_guard lock(d->pendingFramesMutex);
+         d->pendingFrames.remove(frameId);
+     }
++    return submitted;
+ }
+ }
+ 
+diff --git a/src/VideoStream.h b/src/VideoStream.h
+index 4d5fcd9..707c6b4 100644
+--- a/src/VideoStream.h
++++ b/src/VideoStream.h
+@@ -104,7 +104,8 @@ private:
+     void destroySurface();
+     void performReset(QSize size);
+     bool hasInFlightCapacity() const;
+-    void sendNextFrame();
++    bool sendNextFrame();
++    void notifySubmissionThread();
+ 
+     void updateInFlightWindow();
+     double effectiveProducerFps();
+diff --git a/src/VideoStreamSurface.cpp b/src/VideoStreamSurface.cpp
+index 1d059f3..a5c375c 100644
+--- a/src/VideoStreamSurface.cpp
++++ b/src/VideoStreamSurface.cpp
+@@ -185,6 +185,7 @@ void VideoStreamSurface::queueFrame(const VideoFrame &frame)
+             m_frameQueue.append(std::move(nextFrame));
+         }
+     }
++    m_stream->notifySubmissionThread();
+     updateBackpressure();
+ }
+ 
+@@ -203,7 +204,7 @@ VideoFrame VideoStreamSurface::takeNextFrame()
+             frame = m_frameQueue.takeFirst();
+         }
+     }
+-    updateBackpressure();
++    QMetaObject::invokeMethod(this, &VideoStreamSurface::updateBackpressure, Qt::QueuedConnection);
+     return frame;
+ }
+ 
+@@ -393,8 +394,6 @@ bool VideoStreamSurface::sendFrameH264(RdpgfxServerContext *gfxContext, uint32_t
+         return false;
+     }
+ 
+-    QMetaObject::invokeMethod(this, &VideoStreamSurface::updateBackpressure, Qt::QueuedConnection);
+-
+     return true;
+ }
+ 

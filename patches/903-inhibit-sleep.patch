@@ -1,0 +1,74 @@
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index eab8788..56f63f0 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -186,6 +186,22 @@ void SessionController::setOperationMode(OperationMode mode)
+     m_operatingMode = mode;
+ }
+ 
++void SessionController::inhibitSleep()
++{
++    if (m_sleepInhibitor.isValid()) {
++        return;
++    }
++    // Remote input does not count as activity on the seat: the greeter shown there suspends the machine
++    // after its idle timeout, in the middle of a remote session.
++    QDBusInterface manager(u"org.freedesktop.login1"_s, u"/org/freedesktop/login1"_s, u"org.freedesktop.login1.Manager"_s, QDBusConnection::systemBus());
++    const QDBusReply<QDBusUnixFileDescriptor> reply = manager.call(u"Inhibit"_s, u"sleep"_s, u"KRdp"_s, i18n("Remote desktop session active"), u"block"_s);
++    if (reply.isValid()) {
++        m_sleepInhibitor = reply.value();
++    } else {
++        qWarning() << "krdp: could not inhibit sleep:" << reply.error().message();
++    }
++}
++
+ void SessionController::closeClients()
+ {
+     for (const auto &wrapper : m_wrappers) {
+@@ -364,6 +380,9 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+                                             }),
+                              m_wrappers.end());
+ 
++            if (m_wrappers.empty()) {
++                m_sleepInhibitor = {};
++            }
+             if (m_wrappers.empty() && m_operatingMode == OperationMode::RemoteAccess) {
+                 m_unlockPending = false;
+                 if (!m_loginTakeover) {
+@@ -386,6 +405,7 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+             wrapper->session->start();
+         }
+         m_wrappers.push_back(std::move(wrapper));
++        inhibitSleep();
+     });
+ }
+ 
+diff --git a/server/SessionController.h b/server/SessionController.h
+index 8624e11..bc49bb4 100644
+--- a/server/SessionController.h
++++ b/server/SessionController.h
+@@ -8,6 +8,7 @@
+ #include <KStatusNotifierItem>
+ #include <vector>
+ 
++#include <QDBusUnixFileDescriptor>
+ #include <QElapsedTimer>
+ 
+ #include <functional>
+@@ -60,6 +61,7 @@ private:
+     void enterRemoteAccess();
+     void closeClients();
+     Q_SLOT void onSessionUnlockRequested();
++    void inhibitSleep();
+     Q_SLOT void onSessionPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+     KRdp::Server *m_server = nullptr;
+@@ -87,5 +89,8 @@ private:
+     bool m_loginTakeover = false;
+     QElapsedTimer m_lastLoginUnlock;
+ 
++    // logind sleep lock, held while clients are connected
++    QDBusUnixFileDescriptor m_sleepInhibitor;
++
+     KStatusNotifierItem *m_sni;
+ };

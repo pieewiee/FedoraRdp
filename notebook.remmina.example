@@ -1,0 +1,18 @@
+[remmina]
+name=Notebook Plasma (Tunnel)
+protocol=RDP
+server=127.0.0.1:3389
+username=
+colordepth=65
+resolution_mode=2
+scale=2
+sound=local
+microphone=sys:pulse
+disableclipboard=0
+sharewebauthn=1
+cert_ignore=0
+ssh_tunnel_enabled=1
+ssh_tunnel_server=notebook.example.invalid
+ssh_tunnel_loopback=0
+ssh_tunnel_username=
+ssh_tunnel_auth=3
