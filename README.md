@@ -13,7 +13,21 @@ Use this with a trusted notebook and a trusted RDP client. The key stays plugged
 
 An exclamation mark means the request failed. Hover over the extension for details. Verify that the new connection negotiated the channel with `journalctl --user -u fedorardp -b --grep='WebAuthn redirection ready'`. When the channel is absent, ordinary RDP should still work.
 
-**Scope** — Existing-key authentication only. The implementation requests user presence and verification and rejects responses missing either flag. It supports ordinary HTTPS origins on the default port and same-origin frames. It does not enroll keys, enumerate credentials, expose a USB device, handle cross-origin sign-in frames or implement advanced WebAuthn extensions. Desktop applications can use it through a supported browser profile with the extension loaded. Delinea can register an optional confirmation dialog in its temporary Edge profile. Choose **Use RDP key** when the compact window opens, then wait for the readiness notification. Choosing **Continue without** or letting the dialog expire leaves forwarding off. If the browser already shows a QR code, cancel that request before trying again. The shortcut remains available. A successful channel negotiation does not prove a real key works with any particular identity provider.
+**Scope** — Existing-key authentication only. The implementation requests user presence and verification and rejects responses missing either flag. It supports ordinary HTTPS origins on the default port and same-origin frames. It does not enroll keys, enumerate credentials, expose a USB device, handle cross-origin sign-in frames or implement advanced WebAuthn extensions. Desktop applications can use it through a supported browser profile with the extension loaded. A successful channel negotiation does not prove a real key works with any particular identity provider.
+
+## Delinea sign-in without a shortcut
+
+Delinea's compact Edge window can register the optional startup helper in its temporary profile. When the RDP WebAuthn channel is available, choose **Use RDP key** before starting sign-in. Choosing **Continue without** or letting the dialog expire leaves forwarding off. If a QR code is already open, cancel that request before trying again.
+
+To prepare one request automatically in this window, set a per-user preference on the notebook.
+
+```sh
+config="${XDG_CONFIG_HOME:-$HOME/.config}/fedorardp"
+mkdir -p "$config"
+printf '%s\n' prefer-rdp > "$config/delinea-key"
+```
+
+Set the file to `ask` to restore the prompt or `off` to disable startup activation. The preference only affects visible Delinea sign-ins while the per-user channel is listening. Ordinary Edge keeps its toolbar action and keyboard shortcut. The website confirmation, PIN and key touch still apply. The 85-second readiness window begins when Edge attaches the extension.
 
 ## Build and install
 
