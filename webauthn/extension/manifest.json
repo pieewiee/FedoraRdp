@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FedoraRdp Security Key",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Use an existing FIDO2 key on your RDP client for one sign-in.",
   "key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiU9uqV+d7HGouJePavEJ3jbKqCtJGBIyh/G56rhjV7zzBoaDlYDsOtxqa14p0vfkiNYs8sR68TS5vLePS2FT4Q==",
   "permissions": [

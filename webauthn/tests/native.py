@@ -49,6 +49,22 @@ for announce in (False, True):
         peer.send.assert_called_once_with(b'{}')
 print('OK native status acknowledgement and compatibility with the earlier extension')
 
+prompt = str(root / 'prompt.py')
+assert subprocess.run([prompt, 'chrome-extension://invalid/'], stdout=subprocess.PIPE).returncode == 2
+confirm = runpy.run_path(prompt)['confirm']
+for compact, result, allowed in (('0', 0, False), ('1', 1, False), ('1', 0, True)):
+    with (patch.dict(os.environ, {'DPM_COMPACT_EDGE': compact}), patch.object(sys, 'stdin') as inp,
+          patch('subprocess.run') as dialog):
+        inp.buffer = io.BytesIO(packet(b'{"prompt":true}'))
+        dialog.return_value.returncode = result
+        assert confirm() == allowed
+        assert dialog.call_count == int(compact)
+with (patch.dict(os.environ, {'DPM_COMPACT_EDGE': '1'}), patch.object(sys, 'stdin') as inp,
+      patch('subprocess.run', side_effect=subprocess.TimeoutExpired('kdialog', 22))):
+    inp.buffer = io.BytesIO(packet(b'{"prompt":true}'))
+    assert not confirm()
+print('OK compact prompt requires explicit approval and declines on timeout')
+
 if '--connected' in sys.argv:
     # Only use this against the local smoke test server.
     with subprocess.Popen([native, origin], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:

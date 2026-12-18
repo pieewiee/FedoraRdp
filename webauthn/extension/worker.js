@@ -72,6 +72,22 @@ async function toggle() {
     }
 }
 
+// The optional prompt host is registered only in Delinea's visible, temporary
+// profile. Normal Edge and background renewals continue to need a user action.
+let asked = false
+async function offerCompactSignIn() {
+    if (!api || asked || session) return
+    asked = true
+    try {
+        const answer = await chrome.runtime.sendNativeMessage(host + '.prompt', {prompt: true})
+        if (answer?.approved === true && !session) await toggle()
+    } catch {
+        // No prompt host in this browser profile.
+    }
+}
+chrome.runtime.onStartup.addListener(offerCompactSignIn)
+chrome.runtime.onInstalled.addListener(offerCompactSignIn)
+
 chrome.action.onClicked.addListener(toggle)
 chrome.commands.onCommand.addListener(name => {
     if (name === 'toggle-key') return toggle()
