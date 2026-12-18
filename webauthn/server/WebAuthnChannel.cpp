@@ -15,15 +15,23 @@ void Channel::open(HANDLE manager)
 {
     if (attempted || qgetenv("FEDORARDP_WEBAUTHN")!="1") return;
     attempted = true;
+    qCInfo(KRDP) << "WebAuthn: requesting client channel";
     LPSTR buffer = nullptr;
     DWORD size = 0;
-    if (!WTSQuerySessionInformationA(manager, WTS_CURRENT_SESSION, WTSSessionId, &buffer, &size)) return;
+    if (!WTSQuerySessionInformationA(manager, WTS_CURRENT_SESSION, WTSSessionId, &buffer, &size)) {
+        qCWarning(KRDP) << "WebAuthn: session lookup failed";
+        return;
+    }
     DWORD session = 0;
     if (size==sizeof(session)) memcpy(&session,buffer,size);
     WTSFreeMemory(buffer);
-    if (size!=sizeof(session)) return;
+    if (size!=sizeof(session)) {
+        qCWarning(KRDP) << "WebAuthn: invalid session ID size";
+        return;
+    }
     char name[] = "WebAuthN_Channel";
     channel = WTSVirtualChannelOpenEx(session,name,WTS_CHANNEL_OPTION_DYNAMIC);
+    if (!channel) qCWarning(KRDP) << "WebAuthn: could not open the dynamic channel";
     clock.start();
 }
 
@@ -68,7 +76,12 @@ void Channel::close()
 void Channel::receive(const QByteArray &packet)
 {
     if (phase==Phase::Version && packet.size()==8 && qFromLittleEndian<quint32>(packet.constData())==0 &&
-        qFromLittleEndian<quint32>(packet.constData()+4)>0 && listenLocal()) {
+        qFromLittleEndian<quint32>(packet.constData()+4)>0) {
+        if (!listenLocal()) {
+            qCWarning(KRDP) << "WebAuthn: local endpoint unavailable, errno" << errno;
+            close();
+            return;
+        }
         qCInfo(KRDP) << "WebAuthn redirection ready";
         phase=Phase::Idle;
     } else if (phase==Phase::Reply && assertion) {
@@ -76,6 +89,7 @@ void Channel::receive(const QByteArray &packet)
         if (!body.isEmpty() && browser>=0) send(browser,body.constData(),body.size(),MSG_NOSIGNAL);
         finish();
     } else {
+        qCWarning(KRDP) << "WebAuthn: unexpected channel response";
         close();
     }
 }
@@ -88,17 +102,22 @@ void Channel::update()
         PVOID info=nullptr;
         DWORD size=0;
         if (!WTSVirtualChannelQuery(channel,WTSVirtualChannelReady,&info,&size)) {
+            qCWarning(KRDP) << "WebAuthn: client declined or closed the channel";
             close();
             return;
         }
         const bool ready=size==sizeof(BOOL) && *static_cast<BOOL *>(info);
         WTSFreeMemory(info);
         if (!ready) {
-            if (clock.elapsed()>5000) close();
+            if (clock.elapsed()>15000) {
+                qCWarning(KRDP) << "WebAuthn: client channel did not open within 15 seconds";
+                close();
+            }
             return;
         }
         // Command 8 only negotiates the API version. No key discovery.
         if (!sendRequest(QCborValue(QCborMap{{u"command"_s,8}}).toCbor())) {
+            qCWarning(KRDP) << "WebAuthn: failed to request API version";
             close();
             return;
         }
@@ -115,7 +134,10 @@ void Channel::update()
         return;
     }
     if (phase==Phase::Version) {
-        if (clock.elapsed()>5000) close();
+        if (clock.elapsed()>15000) {
+            qCWarning(KRDP) << "WebAuthn: API version negotiation timed out";
+            close();
+        }
         return;
     }
     if (phase==Phase::Idle) {
@@ -160,6 +182,9 @@ void Channel::update()
         phase=Phase::Reply;
     }
     // A late reply cannot be correlated reliably by FreeRDP. Retire this channel on timeout.
-    if (phase==Phase::Reply && clock.elapsed()>65000) close();
+    if (phase==Phase::Reply && clock.elapsed()>65000) {
+        qCWarning(KRDP) << "WebAuthn: no client response, reconnect to reset the channel";
+        close();
+    }
 }
 }
