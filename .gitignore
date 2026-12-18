@@ -6,6 +6,7 @@
 *.crt
 *.key
 *.pem
+*.crx
 *.p12
 *.log
 *.env

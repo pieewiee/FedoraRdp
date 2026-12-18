@@ -34,7 +34,7 @@ function deadline(s, milliseconds) {
     s.timer = setTimeout(() => stop(s, 'RDP security key timed out.'), milliseconds)
 }
 
-chrome.action.onClicked.addListener(async () => {
+async function toggle() {
     if (!api) return badge('!', 'This browser does not support webAuthenticationProxy.')
     if (session) return stop(session)
     const s = {}
@@ -56,6 +56,7 @@ chrome.action.onClicked.addListener(async () => {
                     if (s.closing || s !== session) return api.detach()
                     s.attached = true
                     deadline(s, 85000)
+                    if (message.statusSupported) s.port.postMessage({status: 'attached'})
                     badge('ON', 'Ready for one security key sign-in. Click to cancel.')
                 } catch {
                     stop(s, 'Browser policy or another extension blocked WebAuthn.')
@@ -69,6 +70,11 @@ chrome.action.onClicked.addListener(async () => {
     } catch {
         stop(s, 'The native messaging host is unavailable.')
     }
+}
+
+chrome.action.onClicked.addListener(toggle)
+chrome.commands.onCommand.addListener(name => {
+    if (name === 'toggle-key') return toggle()
 })
 
 if (api) {

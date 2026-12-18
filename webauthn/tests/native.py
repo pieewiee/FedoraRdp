@@ -1,6 +1,9 @@
 #!/usr/bin/python3
 """Exercise the browser framing on an isolated local test channel. No real credentials."""
 import hashlib
+import io
+import runpy
+from unittest.mock import patch, MagicMock
 import base64
 import json
 import os
@@ -15,17 +18,44 @@ manifest = json.loads((root / 'extension/manifest.json').read_text())
 digest = hashlib.sha256(base64.b64decode(manifest['key'])).hexdigest()[:32]
 assert identifier == digest.translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
 assert set(manifest['permissions']) == {'nativeMessaging', 'webAuthenticationProxy'}
+assert manifest['commands']['toggle-key']['suggested_key']['default'] == 'Ctrl+Shift+8'
 origin = f'chrome-extension://{identifier}/'
 native = str(root / 'native.py')
 assert subprocess.run([native, 'chrome-extension://invalid/'], stdout=subprocess.PIPE).returncode == 2
 print('OK native host identity and extension ID')
+# Only the local helper sees the browser's attachment notification. Test both
+# versions of the extension with a fake peer, without starting a browser or touching RDP.
+module = runpy.run_path(native)
+def packet(data):
+    return struct.pack('=I', len(data)) + data
+
+for announce in (False, True):
+    stream = (packet(b'{"status":"attached"}') if announce else b'') + packet(b'{}')
+    incoming, outgoing = io.BytesIO(stream), io.BytesIO()
+    peer = MagicMock()
+    peer.getsockopt.return_value = struct.pack('3i', os.getpid(), os.getuid(), os.getgid())
+    peer.recv.side_effect = [b'ready', b'']
+    peer.send.return_value = 2
+    with (patch.object(sys, 'argv', [native, origin]), patch.object(sys, 'stdin') as inp,
+          patch.object(sys, 'stdout') as out, patch('socket.socket') as sock,
+          patch.object(Path, 'samefile', return_value=True),
+          patch('select.select', return_value=([peer], [], [])),
+          patch('subprocess.run') as notify):
+        inp.buffer, out.buffer = incoming, outgoing
+        sock.return_value.__enter__.return_value = peer
+        assert module['main']() == 0
+        assert notify.call_count == int(announce)
+        assert json.loads(outgoing.getvalue()[4:]) == {'ready': True, 'statusSupported': True}
+        peer.send.assert_called_once_with(b'{}')
+print('OK native status acknowledgement and compatibility with the earlier extension')
+
 if '--connected' in sys.argv:
     # Only use this against the local smoke test server.
     with subprocess.Popen([native, origin], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         header = p.stdout.read(4)
         assert len(header)==4, 'Native host did not report readiness'
         size, = struct.unpack('=I', header)
-        assert size < 128 and json.loads(p.stdout.read(size))=={'ready': True}
+        assert size < 128 and json.loads(p.stdout.read(size))=={'ready': True, 'statusSupported': True}
         # Keep stdin open as the browser does. EOF means cancellation.
         p.stdin.write(struct.pack('=I', 2) + b'{}')
         p.stdin.flush()
