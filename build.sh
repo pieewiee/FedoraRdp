@@ -15,7 +15,7 @@ podman run --rm --security-opt label=disable \
   -e PREFIX="$prefix" -e HOSTQT="$(rpm -q --qf '%{VERSION}' qt6-qtbase | cut -d. -f1,2)" \
   "registry.fedoraproject.org/fedora:$fedora" bash -euo pipefail -c '
     dnf -y -q --disablerepo="*" --enablerepo=fedora --setopt=keepcache=1 --setopt=install_weak_deps=0 install --allowerasing git-core ninja-build cmake gcc-c++ extra-cmake-modules kf6-rpm-macros pipewire-devel \
-      "cmake(FreeRDP)" "cmake(FreeRDP-Server)" "cmake(WinPR)" openssl-devel /usr/bin/winpr-makecert \
+      "cmake(FreeRDP)" "cmake(FreeRDP-Server)" "cmake(FreeRDP-Client)" "cmake(WinPR)" openssl-devel /usr/bin/winpr-makecert \
       "cmake(KF6Config)" "cmake(KF6CoreAddons)" "cmake(KF6Crash)" "cmake(KF6DBusAddons)" "cmake(KF6GuiAddons)" \
       "cmake(KF6I18n)" "cmake(KF6KCMUtils)" "cmake(KF6StatusNotifierItem)" "cmake(KPipeWire)" \
       "cmake(PlasmaWaylandProtocols)" "cmake(Qt6Quick)" "cmake(Qt6WaylandClient)" "cmake(Qt6Keychain)" \
@@ -29,6 +29,8 @@ podman run --rm --security-opt label=disable \
     git fetch -q --depth 1 https://invent.kde.org/plasma/krdp.git "$(cat /src/UPSTREAM)" && git checkout -q FETCH_HEAD
     for p in /src/patches/*.patch; do echo "patch $(basename "$p")"; git apply --index "$p"; done
     cp /src/webauthn/server/*.cpp /src/webauthn/server/*.h src/
+    cp /src/clipboard/IncomingClipboard.* src/
+    bash /src/clipboard/tests/run.sh
     bash /src/webauthn/tests/run.sh
     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$PREFIX" \
       -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF > /out/cmake.log 2>&1 || { grep -A12 "CMake Error" /out/cmake.log; exit 1; }

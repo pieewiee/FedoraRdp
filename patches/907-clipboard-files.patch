@@ -1,0 +1,167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f8803ea..1a76193 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -48,6 +48,7 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS Config DBusAddons KCMUti
+ find_package(FreeRDP 3.1 REQUIRED)
+ find_package(WinPR 3.1 REQUIRED)
+ find_package(FreeRDP-Server 3.1 REQUIRED)
++find_package(FreeRDP-Client 3.32 REQUIRED)
+ find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto)
+ find_package(KPipeWire ${PROJECT_DEP_VERSION} REQUIRED)
+ find_package(XKB REQUIRED)
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1abc905..cb149e9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,6 +21,8 @@ target_sources(KRdp PRIVATE
+     AudioStream.h
+     Clipboard.cpp
+     Clipboard.h
++    IncomingClipboard.cpp
++    IncomingClipboard.h
+     DisplayControl.cpp
+     DisplayControl.h
+     EiConnection.cpp
+@@ -80,6 +82,8 @@ target_sources(KRdp PRIVATE ${_dbus_sources})
+ 
+ target_include_directories(KRdp PUBLIC ${FreeRDP_INCLUDE_DIR} ${WinPR_INCLUDE_DIR} ${FreeRDP_Server_INCLUDE_DIR})
+ 
++target_link_libraries(KRdp PRIVATE freerdp-client)
++
+ target_link_libraries(KRdp PUBLIC
+     Qt::Core
+     Qt::Gui
+diff --git a/src/Clipboard.cpp b/src/Clipboard.cpp
+index 04a22c5..d6f68f2 100644
+--- a/src/Clipboard.cpp
++++ b/src/Clipboard.cpp
+@@ -3,6 +3,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Clipboard.h"
++#include "IncomingClipboard.h"
++
++#include <atomic>
+ 
+ #include <freerdp/freerdp.h>
+ #include <freerdp/peer.h>
+@@ -40,7 +43,8 @@ public:
+ 
+     CliprdrServerContextPtr clipContext = CliprdrServerContextPtr(nullptr, cliprdr_server_context_free);
+ 
+-    bool enabled = false;
++    std::unique_ptr<IncomingClipboard> incoming;
++    std::atomic_bool enabled = false;
+     // mstsc drops a format list sent before its capabilities response; hold until markClientReady()
+     bool clientReady = false;
+     void markClientReady()
+@@ -128,10 +132,7 @@ bool Clipboard::initialize()
+     }
+ 
+     d->clipContext->useLongFormatNames = TRUE;
+-    d->clipContext->streamFileClipEnabled = FALSE;
+-    d->clipContext->fileClipNoFilePaths = FALSE;
+-    d->clipContext->canLockClipData = FALSE;
+-    d->clipContext->hasHugeFileSupport = FALSE;
++    d->incoming = std::make_unique<IncomingClipboard>(d->clipContext.get(), qEnvironmentVariableIntValue("FEDORARDP_CLIPBOARD_FILES") == 1);
+ 
+     d->clipContext->custom = this;
+     d->clipContext->rdpcontext = d->session->rdpPeer()->context;
+@@ -142,6 +143,10 @@ bool Clipboard::initialize()
+     d->clipContext->ClientFormatDataRequest = Private::clientFormatDataRequest;
+     d->clipContext->ClientFormatDataResponse = Private::clientFormatDataResponse;
+ 
++    d->clipContext->ClientFileContentsResponse = [](CliprdrServerContext *context, const CLIPRDR_FILE_CONTENTS_RESPONSE *reply) {
++        return static_cast<Clipboard *>(context->custom)->d->incoming->receiveContents(reply);
++    };
++
+     // returns 0 on success
+     // https://pub.freerdp.com/api/server_2cliprdr__main_8c.html#ab4e8a28c6b4371c2a5f34e8716ab1e9e
+     if (d->clipContext->Start(d->clipContext.get())) {
+@@ -167,15 +172,19 @@ void Clipboard::close()
+         return;
+     }
+ 
++    d->enabled = false;
++    d->incoming->detach();
+     if (d->clipContext->Stop(d->clipContext.get())) {
+         qCWarning(KRDP) << "Could not stop Clipboard context";
+         return;
+     };
+-    d->enabled = false;
+ }
+ 
+ void Clipboard::setServerData(const QMimeData *data)
+ {
++    if (d->enabled) {
++        d->incoming->cancel();
++    }
+     d->serverData.reset(data);
+     QMetaObject::invokeMethod(this, &Clipboard::sendServerData, Qt::QueuedConnection);
+ }
+@@ -209,6 +218,9 @@ void Clipboard::sendServerData()
+ 
+ uint32_t Clipboard::Private::onClientCapabilities(const CLIPRDR_CAPABILITIES *)
+ {
++    if (incoming->negotiated()) {
++        qCDebug(KRDP) << "Client-to-host file clipboard ready";
++    }
+     // covers copy-out with no prior copy-in: mstsc sends no format list when its clipboard starts empty
+     markClientReady();
+     return CHANNEL_RC_OK;
+@@ -219,28 +231,12 @@ uint32_t Clipboard::Private::onClientFormatList(const CLIPRDR_FORMAT_LIST *forma
+     // fallback readiness signal for clients that reach us with a format list first
+     markClientReady();
+ 
+-    for (uint32_t i = 0; i < formatList->numFormats; ++i) {
+-        auto format = formatList->formats[i];
+-
+-        switch (format.formatId) {
+-        case CF_TEXT:
+-        case CF_UNICODETEXT:
+-        case CF_OEMTEXT: {
+-            CLIPRDR_FORMAT_DATA_REQUEST formatDataRequest{.common = CLIPRDR_HEADER({.msgType = CB_FORMAT_DATA_REQUEST, .msgFlags = 0, .dataLen = 4}),
+-                                                          .requestedFormatId = CF_UNICODETEXT};
+-            clipContext->ServerFormatDataRequest(clipContext.get(), &formatDataRequest);
+-            break;
+-        }
+-        default:
+-            break;
+-        }
+-    }
+-
+     // Acknowledge the client's format list (required by CLIPRDR protocol)
+     CLIPRDR_FORMAT_LIST_RESPONSE response = {};
+     response.common.msgType = CB_FORMAT_LIST_RESPONSE;
+     response.common.msgFlags = CB_RESPONSE_OK;
+     clipContext->ServerFormatListResponse(clipContext.get(), &response);
++    incoming->select(*formatList);
+ 
+     return CHANNEL_RC_OK;
+ }
+@@ -280,23 +276,9 @@ uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA
+ 
+ uint32_t Clipboard::Private::onClientFormatDataResponse(const CLIPRDR_FORMAT_DATA_RESPONSE *formatDataResponse)
+ {
+-    if (!(formatDataResponse->common.msgFlags & CB_RESPONSE_OK)) {
+-        return CHANNEL_RC_OK;
+-    }
+-
+-    // dataLen is unsigned; guard before subtracting the null terminator or a short response underflows
+-    if (formatDataResponse->common.dataLen < 2 || !formatDataResponse->requestedFormatData) {
+-        clientData.reset();
++    if (incoming->receive(*formatDataResponse, clientData)) {
+         Q_EMIT q->clientDataChanged();
+-        return CHANNEL_RC_OK; // empty or malformed
+     }
+-    const int nCharacters = int(formatDataResponse->common.dataLen / 2 - 1); // each char16_t is 2 bytes, plus null terminator
+-
+-    clientData.reset(new QMimeData());
+-
+-    clientData->setText(QString::fromUtf16(reinterpret_cast<const char16_t *>(formatDataResponse->requestedFormatData), nCharacters));
+-    Q_EMIT q->clientDataChanged();
+-
+     return CHANNEL_RC_OK;
+ }
+ }

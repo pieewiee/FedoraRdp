@@ -1,6 +1,10 @@
 #!/bin/sh
-# Explicit opt-in for the private loopback deployment only.
-if [ "${RDP_ADDRESS:-127.0.0.1}" != 127.0.0.1 ]; then unset FEDORARDP_WEBAUTHN; fi
+# File paste defaults to on for the private SSH tunnel. WebAuthn is opt-in.
+if [ "${RDP_ADDRESS:-127.0.0.1}" = 127.0.0.1 ]; then
+  export FEDORARDP_CLIPBOARD_FILES="${FEDORARDP_CLIPBOARD_FILES:-1}"
+else
+  unset FEDORARDP_CLIPBOARD_FILES FEDORARDP_WEBAUTHN
+fi
 own="$HOME/.local/opt/krdp/bin/krdpserver"
 if [ "${RDP_VERBOSE:-0}" != 1 ]; then
   export QT_LOGGING_RULES="${QT_LOGGING_RULES:+$QT_LOGGING_RULES;}com.freerdp.info=false;com.freerdp.debug=false"

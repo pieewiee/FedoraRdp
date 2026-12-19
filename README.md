@@ -1,6 +1,18 @@
 # FedoraRdp
 
-A per-user build of KDE KRdp for a Fedora Plasma Wayland notebook. The service listens on loopback and uses an SSH tunnel. The patch set adds audio, microphone support, display handoff and an experimental WebAuthn sign-in path for Edge.
+A per-user build of KDE KRdp for a Fedora Plasma Wayland notebook. The service listens on loopback and uses an SSH tunnel. The patch set adds file paste from the client, audio, microphone support, display handoff and an experimental WebAuthn sign-in path for Edge.
+
+## Copy files from Remmina to the notebook
+
+1. Leave clipboard synchronization enabled in the Remmina RDP profile. Drive redirection is unnecessary. Connect through the SSH tunnel.
+2. Select files or folders in Dolphin on the client and press **Ctrl+C**.
+3. Focus Remmina, open the destination folder in Dolphin on the notebook and press **Ctrl+V**. Keep the connection and clipboard selection unchanged until the copy finishes.
+
+Text works in both directions. File transfer is copy-only from the client to the notebook. The server requests the file list and publishes temporary local URLs through [FreeRDP's FUSE clipboard](https://github.com/FreeRDP/FreeRDP/blob/3.33.1/client/common/client_cliprdr_file.c). Applications on the notebook can read the selected files while the selection is active. This includes previewers. Only copy files you intend to make available to the notebook. Replacing the clipboard or disconnecting retires the URLs.
+
+The notebook needs FreeRDP 3.32 or newer with FUSE support and access to `/dev/fuse`. The client must support streamed files and clipboard locking. Tested with [Remmina 1.4.44](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_cliprdr.c) on Plasma Wayland. One selection can contain up to 16,384 entries including subfolders. Remmina limits each relative path to 259 UTF-16 code units.
+
+`start.sh` enables file paste only on the default loopback listener. Set `Environment=FEDORARDP_CLIPBOARD_FILES=0` in the `[Service]` section of a user service drop-in to disable it. Reload the user manager and restart the service when disconnected. After reconnecting, check the last negotiation with `journalctl --user -u fedorardp -b -g 'Client-to-host file clipboard ready' -n 1`.
 
 ## Try a security key
 
@@ -40,7 +52,7 @@ ln -s "$PWD/fedorardp.service" ~/.config/systemd/user/fedorardp.service
 systemctl --user daemon-reload
 ```
 
-The build pins the KDE revision in `UPSTREAM`, applies the ordered patches, copies in the WebAuthn sources, runs the assertion checks, verifies the dynamic loader and swaps in the new directory. It preserves any previous build in a dated backup. Use `STAGE_ONLY=1 ./build.sh` for a build without installation.
+The build pins the KDE revision in `UPSTREAM`, applies the ordered patches, copies in the clipboard and WebAuthn sources, runs their tests, verifies the dynamic loader and swaps in the new directory. It preserves any previous build in a dated backup. Use `STAGE_ONLY=1 ./build.sh` for a build without installation.
 
 The supplied user unit expects the owner's encrypted systemd credential at `~/.local/share/krdpserver/rdp-password.cred` and an existing KRdp user. Provision it with your normal credential-management process. Keep certificates, credentials, personal profiles and local login automation out of Git. The default exclusive configuration can unlock the user's existing Plasma session following RDP authentication. Use only a trusted client and keep the listener on loopback. Review the shared-mode fallback in `start.sh` before deployment.
 
@@ -59,6 +71,7 @@ Copy `notebook.remmina.example` to a local profile. Replace the example tunnel e
 
 ## Verification
 
+- `clipboard/tests/run.sh` checks format selection, stale replies and file paths during the build. With a C++20 compiler, Qt 6 Core and FreeRDP development headers installed, run `clipboard/tests/run.sh --fuse` on a host with FUSE to test a binary read, URI encoding and selection cleanup. Both modes use synthetic data and leave the desktop clipboard alone.
 - `webauthn/tests/run.sh` needs a compiler and Qt 6 Core headers. It runs in the build container and uses synthetic fixtures.
 - `python3 webauthn/tests/native.py` checks the extension ID and rejects an unrecognized native caller.
 - `webauthn/tests/channel.sh` exercises the installed build with a disposable loopback account and SDL FreeRDP. It checks API-version negotiation and rejection of an invalid request without touching a key. Run while disconnected from RDP.
