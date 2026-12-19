@@ -29,7 +29,7 @@ podman run --rm --security-opt label=disable \
     git fetch -q --depth 1 https://invent.kde.org/plasma/krdp.git "$(cat /src/UPSTREAM)" && git checkout -q FETCH_HEAD
     for p in /src/patches/*.patch; do echo "patch $(basename "$p")"; git apply --index "$p"; done
     cp /src/webauthn/server/*.cpp /src/webauthn/server/*.h src/
-    cp /src/clipboard/IncomingClipboard.* src/
+    cp /src/clipboard/{Incoming,Outgoing}Clipboard.{cpp,h} src/
     bash /src/clipboard/tests/run.sh
     bash /src/webauthn/tests/run.sh
     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$PREFIX" \

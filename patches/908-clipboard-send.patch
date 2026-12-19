@@ -1,0 +1,163 @@
+diff --git a/src/AbstractSession.cpp b/src/AbstractSession.cpp
+index 8fe524b..d6ad17a 100644
+--- a/src/AbstractSession.cpp
++++ b/src/AbstractSession.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <QClipboard>
+ #include <QMimeData>
++#include <QUrl>
+ 
+ #include <KSystemClipboard>
+ 
+@@ -47,16 +48,14 @@ AbstractSession::AbstractSession()
+             return;
+         }
+ 
+-        // text only, arbitrary MIME payloads can block on Wayland/XWayland targets (SAVE_TARGETS)
+-        const QString text = data->hasText() ? data->text() : QString();
+-        if (!data->hasText()) {
+-            qCDebug(KRDP) << "Ignoring non-text clipboard update with formats" << data->formats();
+-        }
+-
+-        // KSystemClipboard keeps ownership of what it returns, copy into a new QMimeData
++        // A KDE file-manager selection has an explicit MIME type. Never
++        // interpret ordinary text, browser links or incoming FUSE URLs as a share.
+         auto newData = new QMimeData();
+-        if (!text.isEmpty()) {
+-            newData->setText(text);
++        if (qEnvironmentVariable("FEDORARDP_CLIPBOARD_FILES") == u"both"
++            && data->hasFormat(QStringLiteral("application/x-kde4-urilist")) && data->hasUrls()) {
++            newData->setUrls(data->urls());
++        } else if (data->hasText()) {
++            newData->setText(data->text());
+         }
+ 
+         Q_EMIT clipboardDataChanged(newData);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index cb149e9..3312a88 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -23,6 +23,8 @@ target_sources(KRdp PRIVATE
+     Clipboard.h
+     IncomingClipboard.cpp
+     IncomingClipboard.h
++    OutgoingClipboard.cpp
++    OutgoingClipboard.h
+     DisplayControl.cpp
+     DisplayControl.h
+     EiConnection.cpp
+diff --git a/src/Clipboard.cpp b/src/Clipboard.cpp
+index d6f68f2..fb8c184 100644
+--- a/src/Clipboard.cpp
++++ b/src/Clipboard.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "Clipboard.h"
+ #include "IncomingClipboard.h"
++#include "OutgoingClipboard.h"
+ 
+ #include <atomic>
+ 
+@@ -44,6 +45,8 @@ public:
+     CliprdrServerContextPtr clipContext = CliprdrServerContextPtr(nullptr, cliprdr_server_context_free);
+ 
+     std::unique_ptr<IncomingClipboard> incoming;
++    OutgoingClipboard outgoing;
++    bool sendFiles = false;
+     std::atomic_bool enabled = false;
+     // mstsc drops a format list sent before its capabilities response; hold until markClientReady()
+     bool clientReady = false;
+@@ -97,6 +100,9 @@ public:
+ 
+     static UINT clientFormatDataRequest(CliprdrServerContext *context, const CLIPRDR_FORMAT_DATA_REQUEST *formatDataRequest)
+     {
++        if (formatDataRequest->requestedFormatId == OutgoingClipboard::fileListId) {
++            return static_cast<Clipboard *>(context->custom)->d->outgoing.sendList(context);
++        }
+         return processInMainThread<&Private::onClientFormatDataRequest>(reinterpret_cast<Clipboard *>(context->custom), formatDataRequest);
+     }
+ 
+@@ -132,7 +138,8 @@ bool Clipboard::initialize()
+     }
+ 
+     d->clipContext->useLongFormatNames = TRUE;
+-    d->incoming = std::make_unique<IncomingClipboard>(d->clipContext.get(), qEnvironmentVariableIntValue("FEDORARDP_CLIPBOARD_FILES") == 1);
++    const auto fileMode = qEnvironmentVariable("FEDORARDP_CLIPBOARD_FILES");
++    d->incoming = std::make_unique<IncomingClipboard>(d->clipContext.get(), fileMode == u"1" || fileMode == u"both");
+ 
+     d->clipContext->custom = this;
+     d->clipContext->rdpcontext = d->session->rdpPeer()->context;
+@@ -147,6 +154,20 @@ bool Clipboard::initialize()
+         return static_cast<Clipboard *>(context->custom)->d->incoming->receiveContents(reply);
+     };
+ 
++    if (fileMode == u"both") {
++        d->clipContext->ClientLockClipboardData = [](CliprdrServerContext *context, const CLIPRDR_LOCK_CLIPBOARD_DATA *packet) -> UINT {
++            static_cast<Clipboard *>(context->custom)->d->outgoing.lock(packet->clipDataId);
++            return CHANNEL_RC_OK;
++        };
++        d->clipContext->ClientUnlockClipboardData = [](CliprdrServerContext *context, const CLIPRDR_UNLOCK_CLIPBOARD_DATA *packet) -> UINT {
++            static_cast<Clipboard *>(context->custom)->d->outgoing.unlock(packet->clipDataId);
++            return CHANNEL_RC_OK;
++        };
++        d->clipContext->ClientFileContentsRequest = [](CliprdrServerContext *context, const CLIPRDR_FILE_CONTENTS_REQUEST *request) {
++            return static_cast<Clipboard *>(context->custom)->d->outgoing.sendContents(context, *request);
++        };
++    }
++
+     // returns 0 on success
+     // https://pub.freerdp.com/api/server_2cliprdr__main_8c.html#ab4e8a28c6b4371c2a5f34e8716ab1e9e
+     if (d->clipContext->Start(d->clipContext.get())) {
+@@ -185,6 +206,7 @@ void Clipboard::setServerData(const QMimeData *data)
+     if (d->enabled) {
+         d->incoming->cancel();
+     }
++    d->outgoing.select({});
+     d->serverData.reset(data);
+     QMetaObject::invokeMethod(this, &Clipboard::sendServerData, Qt::QueuedConnection);
+ }
+@@ -205,8 +227,13 @@ void Clipboard::sendServerData()
+     }
+ 
+     CLIPRDR_FORMAT format = {};
+-    format.formatId = CF_UNICODETEXT;
+-    format.formatName = nullptr;
++    if (d->sendFiles && d->serverData->hasUrls() && d->outgoing.select(d->serverData->urls())) {
++        static char fileListName[] = "FileGroupDescriptorW";
++        format.formatId = OutgoingClipboard::fileListId;
++        format.formatName = fileListName;
++    } else {
++        format.formatId = CF_UNICODETEXT;
++    }
+ 
+     CLIPRDR_FORMAT_LIST formatList = {};
+     formatList.common.msgType = CB_FORMAT_LIST;
+@@ -220,6 +247,10 @@ uint32_t Clipboard::Private::onClientCapabilities(const CLIPRDR_CAPABILITIES *)
+ {
+     if (incoming->negotiated()) {
+         qCDebug(KRDP) << "Client-to-host file clipboard ready";
++        sendFiles = clipContext->ClientFileContentsRequest != nullptr;
++        if (sendFiles) {
++            qCDebug(KRDP) << "Host-to-client file clipboard ready";
++        }
+     }
+     // covers copy-out with no prior copy-in: mstsc sends no format list when its clipboard starts empty
+     markClientReady();
+@@ -236,6 +267,7 @@ uint32_t Clipboard::Private::onClientFormatList(const CLIPRDR_FORMAT_LIST *forma
+     response.common.msgType = CB_FORMAT_LIST_RESPONSE;
+     response.common.msgFlags = CB_RESPONSE_OK;
+     clipContext->ServerFormatListResponse(clipContext.get(), &response);
++    outgoing.select({});
+     incoming->select(*formatList);
+ 
+     return CHANNEL_RC_OK;
+@@ -249,7 +281,7 @@ uint32_t Clipboard::Private::onClientFormatListResponse(const CLIPRDR_FORMAT_LIS
+ 
+ uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA_REQUEST *formatDataRequest)
+ {
+-    if (!serverData || formatDataRequest->requestedFormatId != CF_UNICODETEXT) {
++    if (!serverData || serverData->hasUrls() || formatDataRequest->requestedFormatId != CF_UNICODETEXT) {
+         CLIPRDR_FORMAT_DATA_RESPONSE response = {};
+         response.common.msgType = CB_FORMAT_DATA_RESPONSE;
+         response.common.msgFlags = CB_RESPONSE_FAIL;

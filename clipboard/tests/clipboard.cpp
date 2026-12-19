@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "IncomingClipboard.h"
+#include "OutgoingClipboard.h"
+#include <QDir>
+#include <QTemporaryDir>
+#include <QtEndian>
 #include <QFile>
 #include <QSemaphore>
 #include <QUrl>
@@ -91,6 +95,104 @@ CLIPRDR_FORMAT_DATA_RESPONSE response(const QByteArray &bytes)
     return reply;
 }
 
+void testOutgoing()
+{
+    QTemporaryDir root;
+    assert(root.isValid());
+    const auto source = root.filePath(u"Ä # 100%.bin"_s);
+    const auto url = QUrl::fromLocalFile(source);
+    const auto folder = root.filePath(u"Ordner"_s);
+    assert(QDir().mkdir(folder));
+    const auto nested = folder + u"/Inhalt"_s;
+    const auto link = folder + u"/link"_s;
+    const QByteArray payload("A\xff\0Z", 4);
+    for (const auto &path : {source, nested}) {
+        QFile out(path);
+        assert(out.open(QIODevice::WriteOnly) && out.write(payload) == payload.size());
+    }
+    assert(QFile::link(source, link));
+
+    struct Response {
+        bool ok = false;
+        QByteArray data;
+    } response;
+    CliprdrServerContext channel{};
+    channel.custom = &response;
+    channel.hasHugeFileSupport = true;
+    channel.ServerFormatDataResponse = [](auto *ctx, const CLIPRDR_FORMAT_DATA_RESPONSE *reply) -> UINT {
+        auto *r = static_cast<Response *>(ctx->custom);
+        r->ok = reply->common.msgFlags == CB_RESPONSE_OK;
+        r->data = QByteArray(reinterpret_cast<const char *>(reply->requestedFormatData), reply->common.dataLen);
+        return CHANNEL_RC_OK;
+    };
+    channel.ServerFileContentsResponse = [](auto *ctx, const CLIPRDR_FILE_CONTENTS_RESPONSE *reply) -> UINT {
+        assert(reply->streamId == 42);
+        auto *r = static_cast<Response *>(ctx->custom);
+        r->ok = reply->common.msgFlags == CB_RESPONSE_OK;
+        r->data = QByteArray(reinterpret_cast<const char *>(reply->requestedData), reply->cbRequested);
+        return CHANNEL_RC_OK;
+    };
+
+    OutgoingClipboard send;
+    assert(!send.select({QUrl(u"https://example.org/a"_s)}));
+    assert(!send.select({QUrl(u"file://other/files"_s)}));
+    assert(!send.select({QUrl::fromLocalFile(u"/"_s)}));
+    assert(!send.select({QUrl::fromLocalFile(u"/tmp/FreeRDP.example/1/file"_s)}));
+    assert(send.select({QUrl::fromLocalFile(link)}));
+    send.lock(1);
+    assert(send.sendList(&channel) == CHANNEL_RC_OK && !response.ok);
+    assert(send.select({url, QUrl::fromLocalFile(folder + u'/')}));
+    assert(send.sendList(&channel) == CHANNEL_RC_OK && !response.ok);
+    send.lock(2);
+    assert(send.sendList(&channel) == CHANNEL_RC_OK && response.ok);
+    assert(names(response.data) == QStringList({url.fileName(), u"Ordner"_s}));
+    assert(qFromLittleEndian<quint32>(response.data.constData()) == 3); // skip the nested link
+    assert(!response.data.contains(root.path().toUtf8()));
+
+    CLIPRDR_FILE_CONTENTS_REQUEST request{};
+    request.streamId = 42;
+    request.haveClipDataId = true;
+    request.clipDataId = 2;
+    request.dwFlags = FILECONTENTS_SIZE;
+    request.cbRequested = 8;
+    const auto read = [&] {
+        assert(send.sendContents(&channel, request) == CHANNEL_RC_OK);
+        return response.ok;
+    };
+    assert(read() && response.data.size() == 8 && qFromLittleEndian<quint64>(response.data.constData()) == 4);
+    request.dwFlags = FILECONTENTS_RANGE;
+    request.nPositionLow = 1;
+    request.cbRequested = 2;
+    assert(read() && response.data == payload.mid(1, 2));
+    request.nPositionLow = 0;
+    request.listIndex = 2;
+    request.cbRequested = UINT32_MAX;
+    assert(read() && response.data == payload);
+    request.listIndex = 1;
+    assert(!read()); // directory
+    request.listIndex = 3;
+    assert(!read()); // outside the offer
+    request.listIndex = 0;
+    request.clipDataId = 1;
+    assert(!read());
+    request.clipDataId = 2;
+    request.haveClipDataId = false;
+    assert(!read());
+    request.haveClipDataId = true;
+    request.nPositionHigh = 1;
+    assert(!read());
+    request.nPositionHigh = 0;
+    assert(QFile::remove(source) && QFile::link(nested, source));
+    assert(!read()); // replaced after the offer
+    request.listIndex = 2;
+    assert(read());
+    send.unlock(2);
+    assert(!read());
+    send.lock(3);
+    request.clipDataId = 3;
+    assert(!send.select({}) && !read());
+}
+
 void testFiles()
 {
     Peer peer;
@@ -176,6 +278,8 @@ int main(int argc, char **argv)
     assert(!clipboard.receive(response(text), data));
     assert(!clipboard.receive(response(text), data));
     puts("Clipboard format, path and selection tests passed");
+    testOutgoing();
+    puts("Clipboard send, locking and replacement tests passed");
     if (argc > 1 && std::strcmp(argv[1], "--fuse") == 0) {
         testFiles();
         puts("Clipboard FUSE read and cleanup tests passed");
