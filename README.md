@@ -83,6 +83,14 @@ systemctl --user restart fedorardp.service
 
 Copy `notebook.remmina.example` to a local profile. Replace the example tunnel endpoint, fill in user names and verify the host and server identities. Personal settings stay outside the repository. For rollback, disable the WebAuthn drop-in, remove the extension and its user-specific native messaging manifest, then reload the user manager and restart the service when disconnected. Restore the previous installation directory if needed.
 
+## Virtual displays on Fedora KDE and Aurora
+
+Patch 909 sizes the virtual monitor from the authenticated RDP client's initial desktop request. This avoids starting at 1024 × 768 on systems where the first stream keeps its original size. The width is rounded down to a multiple of 16 and the height to an even value, matching patch 901. Missing or out-of-range dimensions fall back to 1024 × 768. Explicit monitor selections and the existing display-manager handoff are unchanged.
+
+To check the initial size, connect with a specific desktop resolution, run `kscreen-doctor -o` in the remote session, then disconnect and reconnect with a different size. For example, 1920 × 1080 should stay unchanged and 3396 × 1321 should give 3392 × 1320. Check the physical sign-in screen and the session lock after disconnect. Dynamic resizing still depends on the client and the capture stack.
+
+If the remote window stays blank, check `journalctl --user -u fedorardp.service -b` for `No encoder could be created`. A system with only the Fedora `noopenh264` placeholder needs a working encoder for H.264. If systemd reports `243/CREDENTIALS` after an OS replacement, re-provision the encrypted user credential on the current system before testing the display.
+
 ## Verification
 
 - `clipboard/tests/run.sh` checks format selection, stale replies, file paths, range reads and revoked offers during the build. With a C++20 compiler, Qt 6 Core and FreeRDP development headers installed, run `clipboard/tests/run.sh --fuse` on a host with FUSE to test a binary read, URI encoding and selection cleanup. Both modes use synthetic data and leave the desktop clipboard alone.
@@ -99,4 +107,4 @@ The wire format targets FreeRDP's [RDPEWA client](https://github.com/FreeRDP/Fre
 
 ## Patch provenance
 
-The base project is [KDE KRdp](https://invent.kde.org/plasma/krdp). The patches incorporate work from KDE merge requests [239](https://invent.kde.org/plasma/krdp/-/merge_requests/239), [305](https://invent.kde.org/plasma/krdp/-/merge_requests/305) and [311](https://invent.kde.org/plasma/krdp/-/merge_requests/311). Patch 313 is included upstream. Local patches cover GDM handoff, video alignment, standby inhibition, first login, audio continuity, WebAuthn and the file clipboard. Upstream files retain their copyright and license notices. See the SPDX identifiers and license texts in `LICENSES/`.
+The base project is [KDE KRdp](https://invent.kde.org/plasma/krdp). The patches incorporate work from KDE merge requests [239](https://invent.kde.org/plasma/krdp/-/merge_requests/239), [305](https://invent.kde.org/plasma/krdp/-/merge_requests/305) and [311](https://invent.kde.org/plasma/krdp/-/merge_requests/311). Patch 313 is included upstream. Local patches cover GDM handoff, video alignment, standby inhibition, first login, audio continuity, WebAuthn, the file clipboard and initial monitor sizing. Upstream files retain their copyright and license notices. See the SPDX identifiers and license texts in `LICENSES/`.

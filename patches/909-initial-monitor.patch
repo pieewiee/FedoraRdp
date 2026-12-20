@@ -1,0 +1,50 @@
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index 00bbcaf..7c3dfc0 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -252,7 +252,7 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+             KRdp::VirtualMonitor defaultMonitor;
+             defaultMonitor.name = i18n("Remote Monitor");
+             defaultMonitor.dpr = 1;
+-            defaultMonitor.size = QSize(1024, 768);
++            defaultMonitor.size = newConnection->videoStream()->initialMonitorSize();
+             switch (m_operatingMode) {
+             case OperationMode::SharedAccess:
+                 // we do not set a virtual monitor, allowing the client to see all the existing session.
+diff --git a/src/VideoStream.cpp b/src/VideoStream.cpp
+index 2ed887c..1e241f8 100644
+--- a/src/VideoStream.cpp
++++ b/src/VideoStream.cpp
+@@ -578,6 +578,20 @@ void VideoStream::onFrameReceived(const PipeWireFrame &data)
+     d->surface->onFrameReceived(data);
+ }
+ 
++QSize VideoStream::initialMonitorSize() const
++{
++    // Software encoders may keep the virtual output at its initial size.
++    const auto context = d->session->rdpPeerContext();
++    if (context && context->settings) {
++        const auto w = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth);
++        const auto h = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight);
++        if (w >= 320 && h >= 200 && w <= 8192 && h <= 8192 && w * h <= 16777216) {
++            return QSize(int(w & ~15u), int(h & ~1u));
++        }
++    }
++    return QSize(1024, 768);
++}
++
+ bool VideoStream::openChannel()
+ {
+     if (!d->gfxContext) {
+diff --git a/src/VideoStream.h b/src/VideoStream.h
+index 4d5fcd9..a7b806d 100644
+--- a/src/VideoStream.h
++++ b/src/VideoStream.h
+@@ -81,6 +81,7 @@ public:
+     void setRequestedSize(const QSize &size);
+     void setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd = -1);
+ 
++    QSize initialMonitorSize() const;
+     bool openChannel();
+ 
+ private:
