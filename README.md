@@ -28,6 +28,20 @@ Sending from the notebook requires a KDE file selection with local URLs. Plain t
 
 The notebook needs FreeRDP 3.32 or newer with FUSE support and access to `/dev/fuse`. The client must support streamed files and clipboard locking. Tested with [Remmina 1.4.44](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_cliprdr.c) on Plasma Wayland.
 
+### Clipboard stops after a large copy on Fedora 45
+
+The Fedora build `freerdp-3.34.2-1.fc45` can stop the clipboard channel in both directions while the desktop keeps working. Look for `totalLength 1600 changed to ... midway, discarding` followed by `CheckEventHandle failed with error 13!` in the server journal. FreeRDP incorrectly compared the length of the last chunk to the first. [Upstream corrected this in 3.35.0](https://github.com/FreeRDP/FreeRDP/commit/ad1dbac0a175c85d9158c8322167ce84369500e2).
+
+Prefer a fixed Fedora package when available. For the affected build, run the following on the notebook after installing KRdp. The restart disconnects the current RDP session.
+
+```sh
+./clipboard/install-freerdp-fix.sh
+systemctl --user restart fedorardp.service
+journalctl --user -u fedorardp -b -g 'Using the FedoraRdp clipboard fix' -n 1
+```
+
+The script checks the Fedora source RPM and upstream patch, rebuilds just the core library with Podman, and tests it against the host. It leaves system packages untouched. The launcher uses the private copy only for the matching Fedora package. After a package update, restart FedoraRdp to use the system library again. To roll back manually, move `~/.local/opt/fedorardp-fixes/freerdp-3.34.2-1.fc45` out of the fixes directory and restart the service.
+
 ## Try a security key
 
 Use this with a trusted notebook and a trusted RDP client. The key stays plugged into the Linux computer running Remmina. The RDP connection must already be authenticated. This feature cannot sign you into RDP itself.
@@ -93,6 +107,7 @@ If the remote window stays blank, check `journalctl --user -u fedorardp.service 
 
 ## Verification
 
+- The Fedora 45 workaround runs `clipboard/tests/fragments.cpp` with synthetic WTS channel reads. It covers short final chunks, file lists, a 64 KiB response and subsequent messages on the same connection.
 - `clipboard/tests/run.sh` checks format selection, stale replies, file paths, range reads and revoked offers during the build. With a C++20 compiler, Qt 6 Core and FreeRDP development headers installed, run `clipboard/tests/run.sh --fuse` on a host with FUSE to test a binary read, URI encoding and selection cleanup. Both modes use synthetic data and leave the desktop clipboard alone.
 - `webauthn/tests/run.sh` needs a compiler and Qt 6 Core headers. It runs in the build container and uses synthetic fixtures.
 - `python3 webauthn/tests/native.py` checks the extension ID and rejects an unrecognized native caller.
