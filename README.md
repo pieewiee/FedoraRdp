@@ -107,6 +107,18 @@ Check the negotiation with `journalctl --user -u fedorardp -b -g 'Audio:' -n 20`
 
 Guacamole cannot use the SSH tunnel by itself. Listening on a LAN address with `RDP_ADDRESS` exposes the login to that network, so restrict the port to the Guacamole host with a firewall rule.
 
+## Files and long text through Guacamole
+
+Guacamole's clipboard only carries text. For files, use its shared drive. `guacd` offers the drive to the browser itself, so this works although KRdp has no drive redirection:
+
+1. In the Guacamole connection, turn on **Enable drive** (`enable-drive`) and set a **Drive name** (`drive-name`) and a **Drive path** (`drive-path`). The path is a directory that `guacd` can write to. With Docker, mount a host directory there.
+2. Mount the same directory on the Fedora computer, for example with SSHFS or Samba. The drive does not appear in the desktop session by itself.
+3. Reconnect. Drop files on the Guacamole window to upload them, or press Ctrl+Alt+Shift and open the shared drive to upload and download.
+
+Everyone who can open a connection with this drive path can read its files. Folders created from the Fedora side may not be writable for `guacd`.
+
+Pasting a long text (about 800 characters or more) can stop the clipboard in both directions until you reconnect. That is the Fedora 45 problem described in [Clipboard stops after a large copy on Fedora 45](#clipboard-stops-after-a-large-copy-on-fedora-45), and the same fix applies.
+
 ## Virtual displays on Fedora KDE and Aurora
 
 Patch 909 sizes the virtual monitor from the authenticated RDP client's initial desktop request. This avoids starting at 1024 × 768 on systems where the first stream keeps its original size. The width is rounded down to a multiple of 16 and the height to an even value, matching patch 901. Missing or out-of-range dimensions fall back to 1024 × 768. Explicit monitor selections and the existing display-manager handoff are unchanged.
