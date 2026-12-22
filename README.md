@@ -97,6 +97,16 @@ systemctl --user restart fedorardp.service
 
 Copy `notebook.remmina.example` to a local profile. Replace the example tunnel endpoint, fill in user names and verify the host and server identities. Personal settings stay outside the repository. For rollback, disable the WebAuthn drop-in, remove the extension and its user-specific native messaging manifest, then reload the user manager and restart the service when disconnected. Restore the previous installation directory if needed.
 
+## Sound through Guacamole
+
+Patch 910 sends PCM audio in the older Wave format to clients that announce an audio channel version below 8. Apache Guacamole is one of them. Newer clients keep using Wave2 with AAC, Opus or PCM.
+
+In the Guacamole connection, leave **Support audio in console** (`console-audio`) and **Disable audio** (`disable-audio`) off. The first one asks the server to play sound on its own speakers, so nothing is redirected. Reconnect after changing the settings.
+
+Check the negotiation with `journalctl --user -u fedorardp -b -g 'Audio:' -n 20`. It should report `using PCM Wave PDUs` and `negotiated PCM`. While connected, the default output is the **Remote Desktop** sink. An application pinned to another output stays there until you move it.
+
+Guacamole cannot use the SSH tunnel by itself. Listening on a LAN address with `RDP_ADDRESS` exposes the login to that network, so restrict the port to the Guacamole host with a firewall rule.
+
 ## Virtual displays on Fedora KDE and Aurora
 
 Patch 909 sizes the virtual monitor from the authenticated RDP client's initial desktop request. This avoids starting at 1024 × 768 on systems where the first stream keeps its original size. The width is rounded down to a multiple of 16 and the height to an even value, matching patch 901. Missing or out-of-range dimensions fall back to 1024 × 768. Explicit monitor selections and the existing display-manager handoff are unchanged.
@@ -122,4 +132,4 @@ The wire format targets FreeRDP's [RDPEWA client](https://github.com/FreeRDP/Fre
 
 ## Patch provenance
 
-The base project is [KDE KRdp](https://invent.kde.org/plasma/krdp). The patches incorporate work from KDE merge requests [239](https://invent.kde.org/plasma/krdp/-/merge_requests/239), [305](https://invent.kde.org/plasma/krdp/-/merge_requests/305) and [311](https://invent.kde.org/plasma/krdp/-/merge_requests/311). Patch 313 is included upstream. Local patches cover GDM handoff, video alignment, standby inhibition, first login, audio continuity, WebAuthn, the file clipboard and initial monitor sizing. Upstream files retain their copyright and license notices. See the SPDX identifiers and license texts in `LICENSES/`.
+The base project is [KDE KRdp](https://invent.kde.org/plasma/krdp). The patches incorporate work from KDE merge requests [239](https://invent.kde.org/plasma/krdp/-/merge_requests/239), [305](https://invent.kde.org/plasma/krdp/-/merge_requests/305) and [311](https://invent.kde.org/plasma/krdp/-/merge_requests/311). Patch 313 is included upstream. Local patches cover GDM handoff, video alignment, standby inhibition, first login, audio continuity, WebAuthn, the file clipboard, initial monitor sizing and audio for older clients. Upstream files retain their copyright and license notices. See the SPDX identifiers and license texts in `LICENSES/`.

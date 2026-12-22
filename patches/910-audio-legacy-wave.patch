@@ -1,0 +1,93 @@
+diff --git a/src/AudioStream.cpp b/src/AudioStream.cpp
+index e3cb809..2f29738 100644
+--- a/src/AudioStream.cpp
++++ b/src/AudioStream.cpp
+@@ -91,6 +91,9 @@ public:
+     std::chrono::steady_clock::time_point lastSound{};
+     bool idle = false;
+     UINT16 clientFormatIndex = 0;
++    // Clients older than rdpsnd version 8, such as Guacamole, only understand the Wave PDU
++    bool legacyWave = false;
++    AUDIO_FORMAT legacySourceFormat{};
+     HANDLE wakeEvent = nullptr;
+ 
+     void onActivated();
+@@ -100,6 +103,7 @@ public:
+     void onCaptureData(const uint8_t *data, size_t bytes);
+     void drainCaptureRingIntoPending();
+     int frameSamples() const;
++    UINT sendUnit(const QByteArray &unit);
+     QByteArray encodeFrame(const uint8_t *pcm);
+     void sendPackets();
+     uint32_t currentRenderLatencyMs();
+@@ -419,9 +423,9 @@ void AudioStream::Private::onActivated()
+     }
+ 
+     static constexpr UINT16 s_minClientVersionForWave2 = 0x08;
+-    if (version < s_minClientVersionForWave2) {
+-        qCWarning(KRDP) << "Audio: client's rdpsnd version" << version << "predates Wave2 PDU support; audio redirection not available";
+-        return;
++    legacyWave = version < s_minClientVersionForWave2;
++    if (legacyWave) {
++        qCDebug(KRDP) << "Audio: client's rdpsnd version" << version << "predates Wave2 PDU support; using PCM Wave PDUs";
+     }
+ 
+     const rdpSettings *settings = connection->rdpPeerContext()->settings;
+@@ -437,6 +441,9 @@ void AudioStream::Private::onActivated()
+ 
+     for (uint16_t j = 0; j < rdpsnd->num_server_formats; ++j) {
+         const UINT16 formatTag = rdpsnd->server_formats[j].wFormatTag;
++        if (legacyWave && formatTag != WAVE_FORMAT_PCM) {
++            continue;
++        }
+         for (UINT16 i = 0; i < formats.size(); ++i) {
+             if (!audio_format_compatible(&rdpsnd->server_formats[j], &formats[i])) {
+                 continue;
+@@ -597,6 +604,29 @@ QByteArray AudioStream::Private::encodeFrame(const uint8_t *pcm)
+     return unit;
+ }
+ 
++UINT AudioStream::Private::sendUnit(const QByteArray &unit)
++{
++    if (!legacyWave) {
++        return rdpsnd->SendSamples2(rdpsnd,
++                                    clientFormatIndex,
++                                    reinterpret_cast<const BYTE *>(unit.constData()),
++                                    UINT32(unit.size()),
++                                    0,
++                                    UINT32(framesSent * 1000ULL / sampleRate));
++    }
++    // Close() after silence drops the selected format, so select it again when sound returns.
++    if (rdpsnd->selected_client_format != clientFormatIndex || rdpsnd->src_format != &legacySourceFormat) {
++        legacySourceFormat = audioFormat(WAVE_FORMAT_PCM, sampleRate);
++        rdpsnd->src_format = &legacySourceFormat;
++        // One frame per PDU. SendSamples would otherwise hold audio back until its own buffer is full.
++        rdpsnd->latency = frameSamples() * 1000 / int(sampleRate);
++        if (const UINT rc = rdpsnd->SelectFormat(rdpsnd, clientFormatIndex); rc != CHANNEL_RC_OK) {
++            return rc;
++        }
++    }
++    return rdpsnd->SendSamples(rdpsnd, unit.constData(), size_t(unit.size()) / s_blockAlign, 0);
++}
++
+ void AudioStream::Private::sendPackets()
+ {
+     const size_t frameBytes = size_t(frameSamples()) * s_blockAlign;
+@@ -606,15 +636,10 @@ void AudioStream::Private::sendPackets()
+         if (unit.isEmpty()) {
+             continue;
+         }
+-        const UINT rc = rdpsnd->SendSamples2(rdpsnd,
+-                                             clientFormatIndex,
+-                                             reinterpret_cast<const BYTE *>(unit.constData()),
+-                                             UINT32(unit.size()),
+-                                             0,
+-                                             UINT32(framesSent * 1000ULL / sampleRate));
++        const UINT rc = sendUnit(unit);
+         if (rc != CHANNEL_RC_OK) {
+             if (!sendFailedWarned) {
+-                qCWarning(KRDP) << "Audio: SendSamples2 failed (" << rc << ")";
++                qCWarning(KRDP) << "Audio: sending samples failed (" << rc << ")";
+                 sendFailedWarned = true;
+             }
+             break;
